@@ -142,8 +142,8 @@ async function construireMesures(bd, mois, jour = aujourdhui()) {
   return {
     mois,
     mois_libelle: moisAnneeEnLettres(mois),
-    date_effet: dateEffetMesures(),
-    applicable: mesuresApplicables(jour),
+    date_effet: dateEffetMesures(bd),
+    applicable: mesuresApplicables(jour, bd),
     a_penaliser: aPenaliser,
     a_ecarter: aEcarter,
     peuvent_jouer: peuventJouer,
@@ -171,7 +171,7 @@ routeur.get('/', async (requete, reponse) => {
     console.log(
       `[mesures] ${lecture.mois} servi : ${charge.resume.a_penaliser} à pénaliser, ` +
         `${charge.resume.a_ecarter} à écarter, ${charge.resume.a_jour} à jour ` +
-        `(applicable : ${charge.applicable ? 'oui' : `non, à partir du ${dateEffetMesures()}`})`
+        `(applicable : ${charge.applicable ? 'oui' : `non, à partir du ${dateEffetMesures(requete.db)}`})`
     );
     return reponse.status(200).json(charge);
   } catch (erreur) {
@@ -184,13 +184,14 @@ routeur.get('/', async (requete, reponse) => {
  * Refus commun aux deux POST tant que la date d'effet n'est pas atteinte.
  * @returns {boolean} true si la requête a été refusée
  */
-function refuserAvantDateEffet(reponse, action) {
-  if (mesuresApplicables()) return false;
+function refuserAvantDateEffet(reponse, action, bd) {
+  if (mesuresApplicables(undefined, bd)) return false;
 
-  console.warn(`[mesures] ${action} refusée : applicable à partir du ${dateEffetMesures()}`);
+  const effet = dateEffetMesures(bd);
+  console.warn(`[mesures] ${action} refusée : applicable à partir du ${effet}`);
   reponse.status(409).json({
-    error: `Mesures applicables à partir du ${dateEffetMesures()}`,
-    date_effet: dateEffetMesures(),
+    error: `Mesures applicables à partir du ${effet}`,
+    date_effet: effet,
     applicable: false,
   });
   return true;
@@ -201,7 +202,7 @@ function refuserAvantDateEffet(reponse, action) {
  * @body mois (AAAA-MM), member_ids (tableau d'entiers)
  */
 routeur.post('/penalites', exigerRole('censeur'), async (requete, reponse) => {
-  if (refuserAvantDateEffet(reponse, 'application des pénalités')) return;
+  if (refuserAvantDateEffet(reponse, 'application des pénalités', requete.db)) return;
 
   const lecture = lireMois(requete.body?.mois);
   if (lecture.erreur) return reponse.status(400).json({ error: lecture.erreur });
@@ -306,7 +307,7 @@ routeur.post('/penalites', exigerRole('censeur'), async (requete, reponse) => {
  * total « X/38 à jour » l'ignorent désormais.
  */
 routeur.post('/ecarts', exigerRole('secretaire'), async (requete, reponse) => {
-  if (refuserAvantDateEffet(reponse, 'mise à l’écart')) return;
+  if (refuserAvantDateEffet(reponse, 'mise à l’écart', requete.db)) return;
 
   const lecture = lireMois(requete.body?.mois);
   if (lecture.erreur) return reponse.status(400).json({ error: lecture.erreur });

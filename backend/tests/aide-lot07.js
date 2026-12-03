@@ -22,7 +22,7 @@
 const fs = require('node:fs');
 
 const { ouvrir } = require('../src/bd/connexion');
-const { migrer } = require('../src/bd/migration');
+const { migrer, DATE_EFFET_ASSEMBLEE } = require('../src/bd/migration');
 const parametres = require('../src/services/parametres');
 const codes = require('../src/services/codes');
 
@@ -55,6 +55,19 @@ async function ouvrirBase(chemin) {
 
   const bd = ouvrir(chemin, 'test');
   await migrer(bd);
+
+  // LOT 8 — la date d'effet des mesures est devenue un paramètre d'association,
+  // et la migration la pose au mois suivant sur une base VIDE : c'est la
+  // correction du défaut « une association neuve propose d'écarter ses deux
+  // membres ». Or la base de test EST celle de SDE001, l'association historique,
+  // qui a décidé en assemblée du 6 octobre 2026. On la pose donc ici, sans quoi
+  // les tests des lots 4 à 6 ne diraient plus ce qu'ils disent.
+  await bd.executer(
+    `INSERT INTO parametres (cle, valeur, definit_par) VALUES ('date_effet_mesures', ?, 'test')
+       ON CONFLICT (cle) DO UPDATE SET valeur = excluded.valeur`,
+    [DATE_EFFET_ASSEMBLEE]
+  );
+
   await parametres.charger(bd);
   return bd;
 }

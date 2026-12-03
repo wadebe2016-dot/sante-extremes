@@ -136,10 +136,28 @@ const JOUR_ECHEANCE = REGLAGES_HISTORIQUES.jourEcheance;
  */
 const DATE_EFFET_MESURES = '2026-10-06';
 
-/** Date d'effet réellement en vigueur (valeur d'assemblée, sauf surcharge). */
-function dateEffetMesures() {
+/**
+ * Date d'effet réellement en vigueur pour une association.
+ *
+ * LOT 8 — elle est devenue un PARAMÈTRE D'ASSOCIATION. Jusqu'ici c'était une
+ * constante du produit : une association créée aujourd'hui héritait de la date
+ * d'assemblée de Santé des extrêmes, déjà passée, et son premier écran
+ * proposait d'écarter ses deux seuls membres.
+ *
+ * Trois sources, dans cet ordre :
+ *   1. la variable d'environnement, qui ne sert qu'aux tests et à un
+ *      déplacement d'urgence sans reprise du code ;
+ *   2. le paramètre de l'association ;
+ *   3. la date d'assemblée, pour un appel sans base — les tests des lots 4 à 6
+ *      s'y réfèrent et doivent produire les mêmes nombres qu'avant.
+ *
+ * @param {object} [bd] connexion de l'association
+ */
+function dateEffetMesures(bd) {
   const surcharge = String(process.env.DATE_EFFET_MESURES || '').trim();
-  return /^\d{4}-\d{2}-\d{2}$/.test(surcharge) ? surcharge : DATE_EFFET_MESURES;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(surcharge)) return surcharge;
+  if (bd) return parametres.dateEffet(bd);
+  return DATE_EFFET_MESURES;
 }
 
 /** Mois en toutes lettres, index 0 = janvier. */
@@ -339,9 +357,37 @@ function penaliteProposee(nbMois, reglages = REGLAGES_HISTORIQUES) {
   return reglages.penalites[nbMois] || 0;
 }
 
-/** Les mesures sont-elles applicables à cette date ? */
-function mesuresApplicables(jour = aujourdhui()) {
-  return String(jour) >= dateEffetMesures();
+/**
+ * Les mesures sont-elles applicables à cette date, pour cette association ?
+ *
+ * @param {string} [jour] jour de référence, AAAA-MM-JJ
+ * @param {object} [bd] connexion de l'association ; sans elle, date d'assemblée
+ */
+function mesuresApplicables(jour = aujourdhui(), bd = undefined) {
+  return String(jour) >= dateEffetMesures(bd);
+}
+
+/**
+ * Le mois [mois] est-il encore dans les temps au jour [jour] ?
+ *
+ * LOT 8 — LE DÉFAUT CORRIGÉ ICI : le mois de référence était compté en arriéré
+ * dès le 1ᵉʳ, alors que la fenêtre de versement court jusqu'au 5. Une
+ * association créée le 2 du mois voyait donc tous ses membres en retard d'un
+ * mois avant même d'avoir eu le droit de payer, et son premier écran proposait
+ * des pénalités.
+ *
+ * Ne vaut que pour le mois EN COURS : un mois passé est en retard, quelle que
+ * soit l'heure qu'il est. Au-delà de l'échéance, le mois en cours redevient un
+ * mois dû comme les autres — c'est la règle du bureau depuis le LOT 4.
+ *
+ * @param {string} mois mois examiné, AAAA-MM
+ * @param {string} jour jour de référence, AAAA-MM-JJ
+ */
+function moisEncoreDansLesTemps(mois, jour, reglages = REGLAGES_HISTORIQUES) {
+  if (String(mois) !== String(jour).slice(0, 7)) return false;
+  const echeance = `${mois}-${String(reglages.jourEcheance).padStart(2, '0')}`;
+  // Comparaison lexicographique : le format AAAA-MM-JJ la rend chronologique.
+  return String(jour) <= echeance;
 }
 
 /**
@@ -490,9 +536,16 @@ async function construireSituation(bd, mois, jour = aujourdhui()) {
 
     // Un mois est dû s'il est postérieur ou égal au mois d'adhésion, antérieur
     // ou égal au mois demandé, et sans cotisation validée.
+    //
+    // LOT 8 — le mois en cours est retiré tant que la fenêtre de versement n'est
+    // pas close : on ne doit pas encore ce qu'on a jusqu'au 5 pour régler. Sans
+    // cela, une association créée le 2 du mois ouvrait sur des pénalités.
     const moisDus = pasEncoreAdherent
       ? []
-      : listeMois(adhesion, mois).filter((candidat) => !payes.has(candidat));
+      : listeMois(adhesion, mois).filter(
+          (candidat) =>
+            !payes.has(candidat) && !moisEncoreDansLesTemps(candidat, jour, reglages)
+        );
 
     const cotisationDuMois = payes.get(mois) || null;
     const penalitesDues = Math.round(sanction.penalite_due);
@@ -628,6 +681,7 @@ module.exports = {
   dansLesDelais,
   penaliteProposee,
   mesuresApplicables,
+  moisEncoreDansLesTemps,
   moisAdhesion,
   statutMembre,
   construireSituation,

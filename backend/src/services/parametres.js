@@ -19,7 +19,7 @@
  */
 'use strict';
 
-const { PARAMETRES_PAR_DEFAUT } = require('../bd/migration');
+const { PARAMETRES_PAR_DEFAUT, DATE_EFFET_ASSEMBLEE } = require('../bd/migration');
 
 /** Cache des paramètres, par chemin de base. */
 const cache = new Map();
@@ -43,6 +43,10 @@ const CLES_MODIFIABLES = Object.freeze({
   devise: { type: 'devise' },
   postes_depenses: { type: 'postes' },
   fiches_sante_actives: { type: 'booleen' },
+  // LOT 8 — date à partir de laquelle les mesures du mois peuvent être
+  // appliquées. Elle était une constante du produit ; elle appartient en fait à
+  // chaque association, qui la décide en assemblée.
+  date_effet_mesures: { type: 'jour' },
 });
 
 /** Jours de la semaine acceptés pour la séance, index 0 = dimanche (comme Date). */
@@ -126,6 +130,22 @@ function postesDepenses(bd) {
   return Object.freeze(JSON.parse(PARAMETRES_PAR_DEFAUT.postes_depenses));
 }
 
+/**
+ * Date d'effet des mesures de cette association, au format AAAA-MM-JJ.
+ *
+ * Avant elle, les listes de pénalités et de mises à l'écart sont calculées et
+ * consultables — le bureau veut voir venir — mais les POST sont refusés en 409.
+ *
+ * Le repli n'est pas décoratif : une base restaurée d'une sauvegarde antérieure
+ * au LOT 8 n'a pas la clé, et une date d'effet absente ne doit pas se lire
+ * « tout est applicable ». On retombe sur la date d'assemblée de Santé des
+ * extrêmes, qui est la valeur historique du produit.
+ */
+function dateEffet(bd) {
+  const brut = String(lus(bd).date_effet_mesures || '').trim();
+  return /^\d{4}-\d{2}-\d{2}$/.test(brut) ? brut : DATE_EFFET_ASSEMBLEE;
+}
+
 /** Index du jour de séance au sens de Date.getUTCDay ; samedi par défaut. */
 function jourSeance(bd) {
   const nom = texte(bd, 'jour_seance').trim().toLowerCase();
@@ -146,6 +166,7 @@ function vue(bd) {
     devise: texte(bd, 'devise'),
     postes_depenses: postesDepenses(bd),
     fiches_sante_actives: booleen(bd, 'fiches_sante_actives'),
+    date_effet_mesures: dateEffet(bd),
     // Le solde d'ouverture garde sa route dédiée : il est ici pour information.
     solde_ouverture_defini: Boolean(valeurs.solde_ouverture),
   };
@@ -186,6 +207,19 @@ function valider(cle, valeurBrute) {
       return { erreur: `${cle} doit être un nombre entier` };
     }
     return { valeur: String(nombre) };
+  }
+
+  if (regle.type === 'jour') {
+    const jour = String(valeurBrute || '').trim();
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(jour)) {
+      return { erreur: `${cle} attend une date au format AAAA-MM-JJ` };
+    }
+    // La forme ne suffit pas : « 2026-02-31 » passe l'expression régulière.
+    const horodatage = Date.parse(`${jour}T12:00:00Z`);
+    if (Number.isNaN(horodatage) || new Date(horodatage).toISOString().slice(0, 10) !== jour) {
+      return { erreur: `${cle} : ce jour n’existe pas` };
+    }
+    return { valeur: jour };
   }
 
   if (regle.type === 'devise') {
@@ -282,6 +316,7 @@ module.exports = {
   texte,
   booleen,
   postesDepenses,
+  dateEffet,
   jourSeance,
   vue,
   valider,

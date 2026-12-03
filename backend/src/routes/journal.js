@@ -150,7 +150,11 @@ routeur.get('/', async (requete, reponse) => {
                c.motif_refus AS detail,
                c.valide_par AS acteur,
                c.date_paiement AS mois_du,
-               COALESCE(c.date_versement, c.date_validation) AS versement
+               COALESCE(c.date_versement, c.date_validation) AS versement,
+               -- LOT 8 : les lignes nées d'une même déclaration portent le même
+               -- identifiant. Le journal les laisse séparées — un mois reste un
+               -- événement — mais il peut dire qu'elles vont ensemble.
+               c.groupe_declaration AS groupe
           FROM cotisations c
           JOIN members m ON m.id = c.member_id
          WHERE c.statut IN ('validee', 'refusee')
@@ -167,7 +171,8 @@ routeur.get('/', async (requete, reponse) => {
                s.motif AS detail,
                COALESCE(s.inflige_par, 'censeur') AS acteur,
                NULL AS mois_du,
-               NULL AS versement
+               NULL AS versement,
+               NULL AS groupe
           FROM sanctions s
           JOIN members m ON m.id = s.member_id
          WHERE s.statut <> 'annulee'
@@ -183,7 +188,8 @@ routeur.get('/', async (requete, reponse) => {
                s.moyen_reglement AS detail,
                s.encaisse_par AS acteur,
                NULL AS mois_du,
-               NULL AS versement
+               NULL AS versement,
+               NULL AS groupe
           FROM sanctions s
           JOIN members m ON m.id = s.member_id
          WHERE s.type = 'penalite' AND s.statut = 'reglee'
@@ -200,7 +206,8 @@ routeur.get('/', async (requete, reponse) => {
                s.motif AS detail,
                COALESCE(s.inflige_par, 'censeur') AS acteur,
                NULL AS mois_du,
-               NULL AS versement
+               NULL AS versement,
+               NULL AS groupe
           FROM sanctions s
           JOIN members m ON m.id = s.member_id
          WHERE s.type = 'suspension' AND s.statut = 'levee'
@@ -222,7 +229,8 @@ routeur.get('/', async (requete, reponse) => {
                     ELSE COALESCE(MIN(l.categorie), d.categorie) END AS detail,
                d.role_demandeur AS acteur,
                NULL AS mois_du,
-               NULL AS versement
+               NULL AS versement,
+               NULL AS groupe
           FROM demandes d
           LEFT JOIN demande_lignes l ON l.demande_id = d.id
          WHERE strftime('%Y', d.date_demande) = ?
@@ -240,7 +248,8 @@ routeur.get('/', async (requete, reponse) => {
                COALESCE(l.motif_refus, l.categorie) AS detail,
                l.approuve_par AS acteur,
                NULL AS mois_du,
-               NULL AS versement
+               NULL AS versement,
+               NULL AS groupe
           FROM demande_lignes l
          WHERE l.date_decision IS NOT NULL
            AND l.statut IN ('approuvee', 'refusee', 'payee')
@@ -256,7 +265,8 @@ routeur.get('/', async (requete, reponse) => {
                l.categorie AS detail,
                x.decaisse_par AS acteur,
                NULL AS mois_du,
-               NULL AS versement
+               NULL AS versement,
+               NULL AS groupe
           FROM decaissements x
           JOIN demande_lignes l ON l.id = x.ligne_id
          WHERE strftime('%Y', x.date_paiement) = ?
@@ -276,7 +286,8 @@ routeur.get('/', async (requete, reponse) => {
                e.motif AS detail,
                e.acteur AS acteur,
                NULL AS mois_du,
-               NULL AS versement
+               NULL AS versement,
+               NULL AS groupe
           FROM evenements_membres e
           JOIN members m ON m.id = e.member_id
          WHERE strftime('%Y', e.date_evenement) = ?
@@ -291,7 +302,8 @@ routeur.get('/', async (requete, reponse) => {
                NULL AS detail,
                'secretaire' AS acteur,
                NULL AS mois_du,
-               NULL AS versement
+               NULL AS versement,
+               NULL AS groupe
           FROM documents o
          WHERE o.type = 'reglement'
            AND strftime('%Y', o.date_depot) = ?
@@ -327,8 +339,33 @@ routeur.get('/', async (requete, reponse) => {
         acteur: acteurLisible(ligne.acteur),
         date_versement: ligne.versement || null,
         regularisation,
+        groupe_declaration: ligne.groupe || null,
       };
     });
+
+    // LOT 8 — « déclaré avec 2 autres mois ». Une régularisation de trois mois
+    // produit trois événements, et sans ce repère le journal donne à lire trois
+    // versements là où il n'y en a eu qu'un. Un seul aller-retour pour tout le
+    // journal : les identifiants sont rassemblés puis comptés d'un coup.
+    const groupes = [...new Set(evenements.map((evenement) => evenement.groupe_declaration).filter(Boolean))];
+    if (groupes.length > 0) {
+      const tailles = await requete.db.lireToutes(
+        `SELECT groupe_declaration, COUNT(*) AS nombre
+           FROM cotisations
+          WHERE groupe_declaration IN (${groupes.map(() => '?').join(', ')})
+          GROUP BY groupe_declaration`,
+        groupes
+      );
+      const parGroupe = new Map(tailles.map((ligne) => [ligne.groupe_declaration, Number(ligne.nombre)]));
+
+      for (const evenement of evenements) {
+        const taille = parGroupe.get(evenement.groupe_declaration);
+        if (!taille || taille < 2) continue;
+        evenement.groupe_nb_mois = taille;
+        evenement.groupe_libelle =
+          taille === 2 ? 'déclaré avec 1 autre mois' : `déclaré avec ${taille - 1} autres mois`;
+      }
+    }
 
     // Le solde d'ouverture ne vit pas dans une table d'événements : on l'ajoute
     // à sa place chronologique s'il tombe dans l'année demandée.
@@ -352,6 +389,7 @@ routeur.get('/', async (requete, reponse) => {
             acteur: acteurLisible(ouverture.definit_par) || LIBELLE_ROLE.admin,
             date_versement: null,
             regularisation: false,
+            groupe_declaration: null,
           });
           evenements.sort((a, b) => String(b.date).localeCompare(String(a.date)));
         }

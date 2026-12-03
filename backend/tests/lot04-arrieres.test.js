@@ -55,6 +55,7 @@ const lireToutes = (sql, parametres) => bd.lireToutes(sql, parametres);
 const {
   DATE_EFFET_MESURES,
   COTISATION_MENSUELLE,
+  JOUR_ECHEANCE,
   fenetreVersement,
   dansLesDelais,
   moisDecale,
@@ -326,7 +327,11 @@ test('la contribution figure sur chaque ligne d’arriéré', async () => {
 test('la feuille de séance et les mesures suivent la même contribution', async () => {
   await ajouterMembre(1, 'A Cinq Mille', '2026-07', 'actif', 5000);
 
-  const seance = await appeler('/api/seance?date=2026-10-03');
+  // Le 10, et non le 3 : depuis le LOT 8 le mois en cours n'est compté en
+  // arriéré qu'une fois la fenêtre de versement close (le 5). Au 3 octobre,
+  // octobre est dû mais pas en retard — ce test parle de la contribution, pas
+  // de l'échéance, et doit donc se placer après elle.
+  const seance = await appeler('/api/seance?date=2026-10-10');
   const ligne = seance.corps.non_eligibles[0];
   assert.equal(ligne.mois_dus, 4); // juillet à octobre
   assert.equal(ligne.montant_du, 20000); // 4 × 5 000, pas 4 × 10 000
@@ -624,7 +629,9 @@ test('l’ordre des règles d’éligibilité est respecté', async () => {
 
   await ajouterMembre(5, 'Rien Verse', '2026-08');
 
-  const { corps } = await appeler('/api/seance?date=2026-10-03');
+  // Le 10 : la fenêtre de versement d'octobre est close, octobre compte donc
+  // en arriéré (cf. LOT 8). Au 3, il serait dû sans être en retard.
+  const { corps } = await appeler('/api/seance?date=2026-10-10');
   const motifDe = (nom) => corps.non_eligibles.find((ligne) => ligne.name === nom);
 
   assert.deepEqual(corps.eligibles.map((ligne) => ligne.name), ['A Jour']);
@@ -923,12 +930,26 @@ test('/api/stats porte les trois chiffres des raccourcis', async () => {
   const raccourcis = corps.raccourcis;
   assert.ok(raccourcis, 'le bloc raccourcis doit être présent');
 
+  // LOT 8 — le mois en cours n'est compté en arriéré qu'une fois la fenêtre de
+  // versement close. Ce test interroge « aujourd'hui » : il énonce donc la
+  // règle plutôt que de dépendre du jour où on le joue. Avant le 5, les deux
+  // membres en retard en doivent un de moins, et celui qui n'en devait qu'un
+  // ne doit plus rien.
+  const jour = Number(new Date().toISOString().slice(8, 10));
+  const moisEnCoursCompte = jour > JOUR_ECHEANCE;
+  const moisDusDuRetardataire = moisEnCoursCompte ? 1 : 0;
+  const moisDusDeLAncien = moisEnCoursCompte ? 5 : 4;
+
   assert.equal(raccourcis.eligibles_aujourdhui, 1);
-  // 1 × 5 000 + 5 × 10 000 : les contributions ne sont pas uniformes.
-  assert.equal(raccourcis.total_arrieres, 55000);
-  assert.equal(raccourcis.mesures_a_penaliser, 1);
+  // 5 000 par mois pour l'un, 10 000 pour l'autre : les contributions ne sont
+  // pas uniformes.
+  assert.equal(
+    raccourcis.total_arrieres,
+    moisDusDuRetardataire * 5000 + moisDusDeLAncien * 10000
+  );
+  assert.equal(raccourcis.mesures_a_penaliser, moisDusDuRetardataire);
   assert.equal(raccourcis.mesures_a_ecarter, 1);
-  assert.equal(raccourcis.mesures_en_attente, 2);
+  assert.equal(raccourcis.mesures_en_attente, moisDusDuRetardataire + 1);
   assert.equal(raccourcis.total_membres_seance, 3);
 });
 

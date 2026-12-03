@@ -9,15 +9,26 @@
  * LOT 3 : la route passe sous le code trésorier, et accepte un mois de
  * rattrapage (saisie d'un paiement reçu au titre d'un mois antérieur).
  *
+ * LOT 8 : le champ « mois » accepte aussi une LISTE — « [{"mois":"2026-08",
+ * "montant":10000}, …] » — et écrit alors une ligne par mois, toutes rattachées
+ * au même « groupe_declaration ». L'ancien format, un mois en chaîne de
+ * caractères, reste accepté TEL QUEL et conserve exactement ses règles : la
+ * version 8 de l'application est installée sur les téléphones des trente-neuf
+ * membres de SDE001, et elle ne doit pas cesser de fonctionner le jour du
+ * déploiement. Les deux formats sont décrits dans src/services/declaration.js.
+ *
  * TROIS DATES, TROIS USAGES — la confusion entre les deux premières faisait
  * disparaître de l'argent du solde de caisse :
  *
  *   date_paiement    MOIS DÛ. Le 5 du mois concerné, par convention du champ
  *                    « mois ». Sert à la répartition mensuelle : statut
- *                    payé/impayé, historique annuel, exports.
+ *                    payé/impayé, historique annuel, exports. UNE VALEUR PAR
+ *                    LIGNE — c'est ce qui permet à une déclaration de trois
+ *                    mois de rester trois lignes.
  *   date_versement   ENTRÉE EN CAISSE. Le jour où l'argent a été remis, saisi
  *                    par le membre ou le trésorier. OBLIGATOIRE. Sert à la
- *                    trésorerie, et à elle seule.
+ *                    trésorerie, et à elle seule. La MÊME pour tout un groupe :
+ *                    un seul versement a eu lieu.
  *   date_validation  CONTRÔLE DU TRÉSORIER. Posée à la validation. Sert à la
  *                    traçabilité et au journal.
  *
@@ -29,6 +40,7 @@
 const express = require('express');
 const { exigerRole, memeMembre } = require('../middleware/auth');
 const { fenetreVersement, reglagesDe } = require('../services/arrieres');
+const declaration = require('../services/declaration');
 const {
   recevoirJustificatif,
   recevoirRecu,
@@ -59,6 +71,24 @@ function normaliserMoyen(valeur) {
 }
 
 /**
+ * Le champ « mois » reçu est-il une LISTE de mois (format du LOT 8) ?
+ *
+ * C'est ce test, et lui seul, qui décide des règles appliquées :
+ *
+ *   · liste  → règles du LOT 8 : du mois d'adhésion à mois courant + 12, un
+ *              mois ne peut être redéclaré, un montant par mois ;
+ *   · chaîne → règles d'avant, mot pour mot. Un client de la version 8 doit
+ *              obtenir la même réponse qu'hier, y compris ses refus.
+ *
+ * En multipart/form-data tout arrive en texte : une liste s'y reconnaît à son
+ * crochet ouvrant. En JSON, c'est un vrai tableau.
+ */
+function estListeDeMois(valeur) {
+  if (Array.isArray(valeur)) return true;
+  return typeof valeur === 'string' && valeur.trim().startsWith('[');
+}
+
+/**
  * Convertit un mois de cotisation « AAAA-MM » en date de paiement.
  *
  * On retient le 5 du mois à 12:00Z : une date en milieu de journée et de
@@ -72,6 +102,10 @@ function normaliserMoyen(valeur) {
  * mois à venir rendait donc impossible le versement le plus vertueux qui soit —
  * celui fait dans les délais. Hors de cette fenêtre, le refus tient : on
  * n'enregistre pas en mars un paiement pour décembre.
+ *
+ * LOT 8 — cette borne ne vaut QUE pour l'ancien format, un mois à la fois. Une
+ * déclaration en liste peut porter jusqu'à douze mois d'avance : c'est l'objet
+ * même du lot, et la validation en vit dans src/services/declaration.js.
  *
  * @param {object} bd connexion de l'association (fenêtre de versement réglée)
  * @param {string} valeur mois demandé, au format AAAA-MM
@@ -184,6 +218,23 @@ function estRegularisation(moisDu, versement) {
   return du < remis;
 }
 
+/** Fiche minimale d'un membre, telle que la validation d'une déclaration l'exige. */
+const CHAMPS_MEMBRE =
+  'id, name, contribution, date_adhesion, created_at';
+
+/**
+ * Montant formaté pour un message rendu au membre : « 15 000 XAF ».
+ *
+ * Séparateur de milliers posé à la main, avec une espace ordinaire :
+ * « toLocaleString » produit selon les plates-formes une espace fine insécable
+ * que certains claviers de téléphone affichent en carré vide.
+ */
+function montantLisible(montant) {
+  const entier = String(Math.round(Math.abs(montant)));
+  const groupes = entier.replace(/\B(?=(\d{3})+(?!\d))/g, ' ');
+  return `${montant < 0 ? '-' : ''}${groupes} XAF`;
+}
+
 routeur.post(
   '/',
   // 1. Contrôle du code trésorier AVANT de lire le fichier : inutile de
@@ -199,13 +250,16 @@ routeur.post(
     const montant = Number.parseFloat(requete.body?.montant);
     const moyen = normaliserMoyen(requete.body?.moyen);
     const moisDemande = requete.body?.mois;
+    const plusieursMois = estListeDeMois(moisDemande);
 
     if (!Number.isInteger(idMembre) || idMembre <= 0) {
       console.warn(`[cotisations] refus : member_id invalide « ${requete.body?.member_id} »`);
       return reponse.status(400).json({ error: 'Identifiant de membre invalide' });
     }
 
-    if (!Number.isFinite(montant) || montant <= 0) {
+    // En déclaration multi-mois, le montant est porté PAR LIGNE : le champ
+    // global n'a plus de sens, chaque mois pouvant être réglé partiellement.
+    if (!plusieursMois && (!Number.isFinite(montant) || montant <= 0)) {
       console.warn(`[cotisations] refus : montant invalide « ${requete.body?.montant} »`);
       return reponse.status(400).json({ error: 'Le montant doit être un nombre strictement positif' });
     }
@@ -219,7 +273,12 @@ routeur.post(
 
     // Mois facultatif : absent, la cotisation est datée de maintenant (défaut SQL).
     let datePaiement = null;
-    if (moisDemande !== undefined && moisDemande !== null && String(moisDemande).trim() !== '') {
+    if (
+      !plusieursMois &&
+      moisDemande !== undefined &&
+      moisDemande !== null &&
+      String(moisDemande).trim() !== ''
+    ) {
       const conversion = convertirMoisEnDate(requete.db, moisDemande);
       if (conversion.erreur) {
         console.warn(`[cotisations] refus : mois « ${moisDemande} » — ${conversion.erreur}`);
@@ -236,7 +295,10 @@ routeur.post(
     }
 
     try {
-      const membre = await requete.db.lireUne('SELECT id, name FROM members WHERE id = ?', [idMembre]);
+      const membre = await requete.db.lireUne(
+        `SELECT ${CHAMPS_MEMBRE} FROM members WHERE id = ?`,
+        [idMembre]
+      );
       if (!membre) {
         console.warn(`[cotisations] refus : membre #${idMembre} introuvable`);
         return reponse.status(404).json({ error: 'Membre introuvable' });
@@ -251,6 +313,76 @@ routeur.post(
         });
       }
 
+      // --- LOT 8 : saisie couvrant plusieurs mois -------------------------
+      if (plusieursMois) {
+        const preparation = await declaration.preparerDeclaration(requete.db, membre, moisDemande);
+        if (preparation.erreur) {
+          console.warn(`[cotisations] refus (multi-mois) : ${preparation.erreur}`);
+          return reponse.status(400).json({ error: preparation.erreur });
+        }
+
+        // Un seul justificatif pour tout le groupe : un seul versement a eu lieu.
+        let depot = { url: null, cle: null };
+        if (requete.file) {
+          depot = await televerserJustificatifDetaille(requete.file, idMembre);
+        }
+
+        const lignes = [];
+        for (const ligne of preparation.lignes) {
+          const resultat = await requete.db.executer(
+            `INSERT INTO cotisations
+               (member_id, montant, moyen, fichier_s3_url, cle_s3, date_paiement, date_versement,
+                statut, date_validation, valide_par, groupe_declaration, type_mois)
+             VALUES (?, ?, ?, ?, ?, ?, ?, 'validee', strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), ?, ?, ?)`,
+            [
+              idMembre,
+              ligne.montant,
+              moyen,
+              depot.url,
+              depot.cle,
+              ligne.date_paiement,
+              versement.date,
+              requete.agent,
+              preparation.groupe,
+              ligne.type_mois,
+            ]
+          );
+
+          lignes.push({
+            id: resultat.id,
+            member_id: idMembre,
+            mois: ligne.mois,
+            montant: ligne.montant,
+            moyen,
+            date_paiement: ligne.date_paiement,
+            date_versement: versement.date,
+            type_mois: ligne.type_mois,
+            groupe_declaration: preparation.groupe,
+            regularisation: estRegularisation(ligne.date_paiement, versement.date),
+            statut: 'validee',
+          });
+        }
+
+        const libelle = declaration.libelleMois(preparation.lignes.map((ligne) => ligne.mois));
+        console.log(
+          `[cotisations] saisie groupée : ${membre.name} — ${libelle} — ` +
+            `${preparation.total} (${moyen}) — versé le ${versement.date.slice(0, 10)} ` +
+            `— groupe ${preparation.groupe}`
+        );
+
+        return reponse.status(201).json({
+          groupe_declaration: preparation.groupe,
+          nb_mois: lignes.length,
+          total: preparation.total,
+          moyen,
+          date_versement: versement.date,
+          statut: 'validee',
+          lignes,
+          message: `${lignes.length} mois enregistré${lignes.length > 1 ? 's' : ''} pour ${montantLisible(preparation.total)}.`,
+        });
+      }
+
+      // --- Ancien format : un mois, ou aucun ------------------------------
       // Le justificatif est facultatif : un paiement en espèce peut être saisi sans photo
       let urlJustificatif = null;
       if (requete.file) {
@@ -262,18 +394,28 @@ routeur.post(
       // Saisie par le trésorier : la cotisation est validée d'emblée.
       const resultat = datePaiement
         ? await requete.db.executer(
-            `INSERT INTO cotisations (member_id, montant, moyen, fichier_s3_url, date_paiement, date_versement, statut, date_validation, valide_par)
-             VALUES (?, ?, ?, ?, ?, ?, 'validee', strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), ?)`,
-            [idMembre, montant, moyen, urlJustificatif, datePaiement, versement.date, requete.agent]
+            `INSERT INTO cotisations (member_id, montant, moyen, fichier_s3_url, date_paiement, date_versement, statut, date_validation, valide_par, type_mois)
+             VALUES (?, ?, ?, ?, ?, ?, 'validee', strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), ?, ?)`,
+            [
+              idMembre,
+              montant,
+              moyen,
+              urlJustificatif,
+              datePaiement,
+              versement.date,
+              requete.agent,
+              declaration.typeMois(String(datePaiement).slice(0, 7)),
+            ]
           )
         : await requete.db.executer(
-            `INSERT INTO cotisations (member_id, montant, moyen, fichier_s3_url, date_versement, statut, date_validation, valide_par)
-             VALUES (?, ?, ?, ?, ?, 'validee', strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), ?)`,
+            `INSERT INTO cotisations (member_id, montant, moyen, fichier_s3_url, date_versement, statut, date_validation, valide_par, type_mois)
+             VALUES (?, ?, ?, ?, ?, 'validee', strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), ?, 'courant')`,
             [idMembre, montant, moyen, urlJustificatif, versement.date, requete.agent]
           );
 
       const cotisation = await requete.db.lireUne(
-        `SELECT id, member_id, montant, moyen, fichier_s3_url, date_paiement, date_versement, valide_par
+        `SELECT id, member_id, montant, moyen, fichier_s3_url, date_paiement, date_versement,
+                valide_par, groupe_declaration, type_mois
            FROM cotisations WHERE id = ?`,
         [resultat.id]
       );
@@ -306,6 +448,10 @@ routeur.post(
 // Garde-fou : la route est publique et écrit en base. Sans plafond, un robot
 // remplirait la file d'attente du trésorier. Compteur en mémoire, remis à zéro
 // au redémarrage — suffisant pour une instance unique.
+//
+// LOT 8 — le quota compte les DÉCLARATIONS, pas les mois. Une régularisation de
+// douze mois est un seul geste et doit en coûter un seul : compter les lignes
+// aurait épuisé le quota d'un membre consciencieux dès sa première saisie.
 const FENETRE_DECLARATIONS_MS = 60 * 60 * 1000;
 const DECLARATIONS_MAX = 10;
 const declarationsParSource = new Map();
@@ -330,11 +476,16 @@ function quotaDeclarationsDepasse(source) {
 
 /**
  * POST /api/cotisations/declarer — déclaration par le membre (PUBLIQUE).
- * multipart : member_id, mois (AAAA-MM), date_versement (AAAA-MM-JJ), montant,
- * moyen, fichier (obligatoire en Mobile Money).
+ * multipart : member_id, mois, date_versement (AAAA-MM-JJ), montant, moyen,
+ * fichier (obligatoire en Mobile Money).
  *
- * Le membre déclare deux choses distinctes : le mois qu'il règle, et le jour où
- * il a remis l'argent. La seconde est celle qui comptera en caisse.
+ * Le membre déclare deux choses distinctes : le ou les mois qu'il règle, et le
+ * jour où il a remis l'argent. La seconde est celle qui comptera en caisse.
+ *
+ * LOT 8 — « mois » accepte une liste : « [{"mois":"2026-08","montant":10000},
+ * …] ». Une ligne est écrite par mois, toutes rattachées au même groupe et au
+ * même justificatif. Un mois seul en chaîne de caractères garde ses règles
+ * d'avant, à la virgule près.
  */
 routeur.post(
   '/declarer',
@@ -346,13 +497,15 @@ routeur.post(
     const idMembre = Number.parseInt(requete.body?.member_id, 10);
     const montant = Number.parseFloat(requete.body?.montant);
     const moyen = normaliserMoyen(requete.body?.moyen);
-    const moisDemande = String(requete.body?.mois || '').trim();
+    const moisRecu = requete.body?.mois;
+    const plusieursMois = estListeDeMois(moisRecu);
+    const moisDemande = plusieursMois ? null : String(moisRecu || '').trim();
 
     if (!Number.isInteger(idMembre) || idMembre <= 0) {
       return reponse.status(400).json({ error: 'Identifiant de membre invalide' });
     }
 
-    if (!Number.isFinite(montant) || montant <= 0) {
+    if (!plusieursMois && (!Number.isFinite(montant) || montant <= 0)) {
       return reponse.status(400).json({ error: 'Le montant doit être un nombre strictement positif' });
     }
 
@@ -362,9 +515,12 @@ routeur.post(
         .json({ error: `Moyen de paiement invalide (attendu : ${MOYENS_AUTORISES.join(' ou ')})` });
     }
 
-    const conversion = convertirMoisEnDate(requete.db, moisDemande);
-    if (conversion.erreur) {
-      return reponse.status(400).json({ error: conversion.erreur });
+    let conversion = null;
+    if (!plusieursMois) {
+      conversion = convertirMoisEnDate(requete.db, moisDemande);
+      if (conversion.erreur) {
+        return reponse.status(400).json({ error: conversion.erreur });
+      }
     }
 
     const versement = lireDateVersement(requete.body?.date_versement);
@@ -392,11 +548,84 @@ routeur.post(
     }
 
     try {
-      const membre = await requete.db.lireUne('SELECT id, name FROM members WHERE id = ?', [idMembre]);
+      const membre = await requete.db.lireUne(
+        `SELECT ${CHAMPS_MEMBRE} FROM members WHERE id = ?`,
+        [idMembre]
+      );
       if (!membre) {
         return reponse.status(404).json({ error: 'Membre introuvable' });
       }
 
+      // --- LOT 8 : déclaration couvrant plusieurs mois --------------------
+      if (plusieursMois) {
+        const preparation = await declaration.preparerDeclaration(requete.db, membre, moisRecu);
+        if (preparation.erreur) {
+          console.warn(`[declaration] refus (multi-mois) : ${preparation.erreur}`);
+          // 409 quand le refus porte sur un mois déjà pris — c'est un conflit
+          // d'état, pas une saisie malformée, et l'application le distingue.
+          const conflit = /déjà/.test(preparation.erreur);
+          return reponse.status(conflit ? 409 : 400).json({ error: preparation.erreur });
+        }
+
+        const depot = requete.file
+          ? await televerserJustificatifDetaille(requete.file, idMembre)
+          : { url: null, cle: null };
+
+        const lignes = [];
+        for (const ligne of preparation.lignes) {
+          const resultat = await requete.db.executer(
+            `INSERT INTO cotisations
+               (member_id, montant, moyen, fichier_s3_url, cle_s3, statut, date_paiement,
+                date_versement, groupe_declaration, type_mois)
+             VALUES (?, ?, ?, ?, ?, 'en_attente', ?, ?, ?, ?)`,
+            [
+              idMembre,
+              ligne.montant,
+              moyen,
+              depot.url,
+              depot.cle,
+              ligne.date_paiement,
+              versement.date,
+              preparation.groupe,
+              ligne.type_mois,
+            ]
+          );
+
+          lignes.push({
+            id: resultat.id,
+            member_id: idMembre,
+            mois: ligne.mois,
+            montant: ligne.montant,
+            type_mois: ligne.type_mois,
+            date_paiement: ligne.date_paiement,
+            regularisation: estRegularisation(ligne.date_paiement, versement.date),
+          });
+        }
+
+        const libelle = declaration.libelleMois(preparation.lignes.map((ligne) => ligne.mois));
+        console.log(
+          `[declaration] déclaration groupée reçue : ${membre.name} — ${libelle} — ` +
+            `${preparation.total} (${moyen}), versé le ${versement.date.slice(0, 10)} ` +
+            `— groupe ${preparation.groupe}`
+        );
+
+        const pluriel = lignes.length > 1 ? 's' : '';
+        return reponse.status(201).json({
+          groupe_declaration: preparation.groupe,
+          member_id: idMembre,
+          nb_mois: lignes.length,
+          total: preparation.total,
+          moyen,
+          date_versement: versement.date,
+          statut: 'en_attente',
+          lignes,
+          message:
+            `${lignes.length} mois déclaré${pluriel} pour ${montantLisible(preparation.total)}. ` +
+            'En attente de validation par le trésorier.',
+        });
+      }
+
+      // --- Ancien format : un seul mois -----------------------------------
       // Un mois déjà réglé — ou déjà déclaré — ne se déclare pas deux fois.
       const existante = await requete.db.lireUne(
         `SELECT id, statut FROM cotisations
@@ -422,9 +651,18 @@ routeur.post(
         : { url: null, cle: null };
 
       const resultat = await requete.db.executer(
-        `INSERT INTO cotisations (member_id, montant, moyen, fichier_s3_url, cle_s3, statut, date_paiement, date_versement)
-         VALUES (?, ?, ?, ?, ?, 'en_attente', ?, ?)`,
-        [idMembre, montant, moyen, depot.url, depot.cle, conversion.date, versement.date]
+        `INSERT INTO cotisations (member_id, montant, moyen, fichier_s3_url, cle_s3, statut, date_paiement, date_versement, type_mois)
+         VALUES (?, ?, ?, ?, ?, 'en_attente', ?, ?, ?)`,
+        [
+          idMembre,
+          montant,
+          moyen,
+          depot.url,
+          depot.cle,
+          conversion.date,
+          versement.date,
+          declaration.typeMois(moisDemande),
+        ]
       );
 
       console.log(
@@ -450,12 +688,29 @@ routeur.post(
   }
 );
 
-/** GET /api/cotisations/en-attente — file de validation du trésorier. */
+/**
+ * GET /api/cotisations/en-attente — file de validation du trésorier.
+ *
+ * LOT 8 — la réponse porte DEUX vues des mêmes lignes :
+ *
+ *   declarations  la liste plate, ligne par ligne, telle qu'elle a toujours été
+ *                 servie. La version 8 de l'application ne lit que celle-là et
+ *                 continue de fonctionner sans mise à jour.
+ *   groupes       une entrée par déclaration. C'est elle qui permet au trésorier
+ *                 de lire « Jean Bosco NGEND — 3 mois (août, sept., oct.) —
+ *                 15 000 XAF — 1 justificatif » au lieu de trois cartes
+ *                 identiques portant la même photo.
+ *
+ * Les lignes sans groupe — tout l'historique d'avant le LOT 8, et les
+ * déclarations d'un mois faites par un ancien client — forment chacune un
+ * groupe d'une seule ligne. L'écran n'a donc qu'une forme à traiter.
+ */
 routeur.get('/en-attente', exigerRole('tresorier'), async (requete, reponse) => {
   try {
     const lignes = await requete.db.lireToutes(
       `SELECT c.id, c.member_id, m.name AS member_name, c.montant, c.moyen,
-              c.date_paiement, c.date_versement, c.cle_s3, c.fichier_s3_url
+              c.date_paiement, c.date_versement, c.cle_s3, c.fichier_s3_url,
+              c.groupe_declaration, c.type_mois
          FROM cotisations c
          JOIN members m ON m.id = c.member_id
         WHERE c.statut = 'en_attente'
@@ -487,18 +742,94 @@ routeur.get('/en-attente', exigerRole('tresorier'), async (requete, reponse) => 
           // elle qui décidera du solde, et lui seul peut la contester.
           date_versement: ligne.date_versement || null,
           regularisation: estRegularisation(ligne.date_paiement, ligne.date_versement),
+          groupe_declaration: ligne.groupe_declaration || null,
+          type_mois: ligne.type_mois || null,
           justificatif_url: url,
         };
       })
     );
 
-    console.log(`[declaration] file de validation servie : ${declarations.length} en attente`);
-    return reponse.status(200).json({ declarations, total: declarations.length });
+    const groupes = regrouperDeclarations(declarations);
+
+    console.log(
+      `[declaration] file de validation servie : ${declarations.length} ligne(s) en attente, ` +
+        `${groupes.length} déclaration(s)`
+    );
+    return reponse.status(200).json({
+      declarations,
+      total: declarations.length,
+      groupes,
+      total_groupes: groupes.length,
+    });
   } catch (erreur) {
     console.error(`[declaration] lecture de la file impossible : ${erreur.message}`);
     return reponse.status(500).json({ error: 'Impossible de charger les déclarations' });
   }
 });
+
+/**
+ * Rassemble les lignes en attente par déclaration d'origine.
+ *
+ * Une ligne sans « groupe_declaration » forme son propre groupe : l'écran du
+ * trésorier n'a ainsi qu'une seule forme à afficher, et l'historique d'avant le
+ * LOT 8 s'y range sans traitement particulier.
+ *
+ * @param {Array<object>} declarations lignes mises en forme
+ * @returns {Array<object>} groupes, dans l'ordre du premier mois dû
+ */
+function regrouperDeclarations(declarations) {
+  const parGroupe = new Map();
+
+  for (const ligne of declarations) {
+    // Une ligne isolée porte une clé qui ne peut appartenir à aucune autre.
+    const cle = ligne.groupe_declaration
+      ? `g:${ligne.groupe_declaration}`
+      : `l:${ligne.id}`;
+
+    if (!parGroupe.has(cle)) {
+      parGroupe.set(cle, {
+        groupe: cle,
+        groupe_declaration: ligne.groupe_declaration,
+        member_id: ligne.member_id,
+        member_name: ligne.member_name,
+        moyen: ligne.moyen,
+        date_versement: ligne.date_versement,
+        mois: [],
+        lignes: [],
+        total: 0,
+        justificatif_url: null,
+        justificatif_cotisation_id: null,
+      });
+    }
+
+    const groupe = parGroupe.get(cle);
+    groupe.mois.push(ligne.mois);
+    groupe.lignes.push(ligne);
+    groupe.total += ligne.montant;
+    // Un seul justificatif par groupe : le premier rencontré est le bon, les
+    // lignes d'une même déclaration partageant la même clé S3.
+    if (!groupe.justificatif_url && ligne.justificatif_url) {
+      groupe.justificatif_url = ligne.justificatif_url;
+      groupe.justificatif_cotisation_id = ligne.id;
+    }
+  }
+
+  return [...parGroupe.values()]
+    .map((groupe) => ({
+      ...groupe,
+      nb_mois: groupe.mois.length,
+      mois_libelle: declaration.libelleMois(groupe.mois),
+      // Une déclaration d'une seule ligne se valide par sa ligne ; le bouton
+      // « Tout valider » n'a de sens qu'au-delà, et seulement si le groupe
+      // existe réellement en base.
+      validation_groupee: Boolean(groupe.groupe_declaration) && groupe.mois.length > 1,
+      regularisation: groupe.lignes.some((ligne) => ligne.regularisation),
+    }))
+    .sort((a, b) => {
+      if (a.mois[0] !== b.mois[0]) return a.mois[0] < b.mois[0] ? -1 : 1;
+      return a.member_name.localeCompare(b.member_name, 'fr');
+    });
+}
 
 /** GET /api/cotisations/:id/justificatif — URL pré-signée (trésorier). */
 routeur.get('/:id/justificatif', exigerRole('tresorier'), async (requete, reponse) => {
@@ -644,9 +975,204 @@ routeur.post('/:id/refuser', exigerRole('tresorier'), async (requete, reponse) =
   }
 });
 
+// ---------------------------------------------------------------------------
+// LOT 8 — Validation et refus GROUPÉS
+//
+// Trois mois régularisés d'un seul versement se jugent en un seul geste : le
+// trésorier reconnaît le transfert, ou il ne le reconnaît pas. Lui faire
+// répéter trois fois la même décision était la vraie raison pour laquelle les
+// régularisations traînaient dans la file.
+//
+// Les règles ne bougent pas d'un pouce :
+//   · code trésorier exigé ;
+//   · UN TRÉSORIER NE VALIDE JAMAIS SA PROPRE COTISATION — la vérification
+//     porte sur le membre du groupe, et un groupe n'appartient qu'à un membre ;
+//   · le refus exige un motif ;
+//   · seules les lignes encore « en_attente » sont touchées : rejouer l'envoi
+//     après une coupure réseau ne défait rien et ne compte rien deux fois.
+//
+// La validation ligne par ligne reste ouverte, et c'est voulu : le trésorier
+// peut déplier un groupe pour valider août et refuser octobre.
+// ---------------------------------------------------------------------------
+
+/** Longueur maximale d'un identifiant de groupe accepté en paramètre d'URL. */
+const GROUPE_MAX = 64;
+
+/**
+ * Lit les lignes d'un groupe et vérifie que le trésorier a le droit d'y toucher.
+ *
+ * @returns {Promise<{lignes: Array<object>, membre: string}|{code: number, erreur: string}>}
+ */
+async function lireGroupe(requete, groupe) {
+  if (!groupe || groupe.length > GROUPE_MAX || !/^[A-Za-z0-9-]+$/.test(groupe)) {
+    return { code: 400, erreur: 'Identifiant de groupe invalide' };
+  }
+
+  const lignes = await requete.db.lireToutes(
+    `SELECT c.id, c.member_id, c.montant, c.statut, c.date_paiement, m.name AS member_name
+       FROM cotisations c JOIN members m ON m.id = c.member_id
+      WHERE c.groupe_declaration = ?
+      ORDER BY c.date_paiement ASC, c.id ASC`,
+    [groupe]
+  );
+
+  if (lignes.length === 0) {
+    return { code: 404, erreur: 'Déclaration groupée introuvable' };
+  }
+
+  const membre = lignes[0].member_name;
+
+  if (requete.tresorier && memeMembre(membre, requete.tresorier)) {
+    console.warn(`[declaration] refus : ${requete.tresorier} traite sa propre déclaration groupée`);
+    return { code: 403, erreur: 'Un trésorier ne peut pas traiter sa propre cotisation' };
+  }
+
+  return { lignes, membre };
+}
+
+/** POST /api/cotisations/groupe/:groupe/valider — valide tous les mois du groupe. */
+routeur.post('/groupe/:groupe/valider', exigerRole('tresorier'), async (requete, reponse) => {
+  const groupe = String(requete.params.groupe || '').trim();
+
+  try {
+    const lecture = await lireGroupe(requete, groupe);
+    if (lecture.erreur) return reponse.status(lecture.code).json({ error: lecture.erreur });
+
+    const aValider = lecture.lignes.filter((ligne) => ligne.statut === 'en_attente');
+    if (aValider.length === 0) {
+      return reponse.status(409).json({ error: 'Aucun mois de cette déclaration n’est en attente' });
+    }
+
+    const resultat = await requete.db.executer(
+      `UPDATE cotisations
+          SET statut = 'validee',
+              motif_refus = NULL,
+              valide_par = ?,
+              date_validation = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+        WHERE groupe_declaration = ? AND statut = 'en_attente'`,
+      [requete.agent, groupe]
+    );
+
+    const mois = aValider.map((ligne) => String(ligne.date_paiement).slice(0, 7));
+    const total = aValider.reduce((somme, ligne) => somme + Number(ligne.montant), 0);
+
+    console.log(
+      `[declaration] groupe validé : ${lecture.membre} — ${declaration.libelleMois(mois)} — ` +
+        `${total} — ${resultat.changements} ligne(s) — par ${requete.agent}`
+    );
+
+    return reponse.status(200).json({
+      groupe_declaration: groupe,
+      member_id: aValider[0].member_id,
+      member_name: lecture.membre,
+      nb_mois: resultat.changements,
+      mois,
+      mois_libelle: declaration.libelleMois(mois),
+      total,
+      statut: 'validee',
+      valide_par: requete.agent,
+      message: `${resultat.changements} mois validé${resultat.changements > 1 ? 's' : ''} pour ${montantLisible(total)}.`,
+    });
+  } catch (erreur) {
+    console.error(`[declaration] validation du groupe ${groupe} : ${erreur.message}`);
+    return reponse.status(500).json({ error: 'Impossible de valider la déclaration groupée' });
+  }
+});
+
+/** POST /api/cotisations/groupe/:groupe/refuser — refuse tous les mois du groupe. */
+routeur.post('/groupe/:groupe/refuser', exigerRole('tresorier'), async (requete, reponse) => {
+  const groupe = String(requete.params.groupe || '').trim();
+  const motif = typeof requete.body?.motif === 'string' ? requete.body.motif.trim() : '';
+
+  // Un refus sans motif est incompréhensible pour le membre qui le reçoit —
+  // d'autant plus quand il porte sur plusieurs mois d'un coup.
+  if (!motif) {
+    return reponse.status(400).json({ error: 'Le motif du refus est obligatoire' });
+  }
+
+  try {
+    const lecture = await lireGroupe(requete, groupe);
+    if (lecture.erreur) return reponse.status(lecture.code).json({ error: lecture.erreur });
+
+    const aRefuser = lecture.lignes.filter((ligne) => ligne.statut === 'en_attente');
+    if (aRefuser.length === 0) {
+      return reponse.status(409).json({ error: 'Aucun mois de cette déclaration n’est en attente' });
+    }
+
+    const resultat = await requete.db.executer(
+      `UPDATE cotisations
+          SET statut = 'refusee', motif_refus = ?, valide_par = ?, date_validation = NULL
+        WHERE groupe_declaration = ? AND statut = 'en_attente'`,
+      [motif.slice(0, 200), requete.agent, groupe]
+    );
+
+    const mois = aRefuser.map((ligne) => String(ligne.date_paiement).slice(0, 7));
+
+    console.log(
+      `[declaration] groupe refusé : ${lecture.membre} — ${declaration.libelleMois(mois)} — ` +
+        `${resultat.changements} ligne(s) — ${motif}`
+    );
+
+    return reponse.status(200).json({
+      groupe_declaration: groupe,
+      member_id: aRefuser[0].member_id,
+      member_name: lecture.membre,
+      nb_mois: resultat.changements,
+      mois,
+      mois_libelle: declaration.libelleMois(mois),
+      statut: 'refusee',
+      motif_refus: motif,
+      valide_par: requete.agent,
+    });
+  } catch (erreur) {
+    console.error(`[declaration] refus du groupe ${groupe} : ${erreur.message}`);
+    return reponse.status(500).json({ error: 'Impossible de refuser la déclaration groupée' });
+  }
+});
+
+/**
+ * GET /api/cotisations/mois-declarables?member_id=… — grille des mois.
+ *
+ * L'écran de déclaration propose une grille de vingt-cinq mois, chacun marqué
+ * « payé », « en attente », « impayé » ou « à venir ». Le calcul vit ici et non
+ * dans l'application : c'est le serveur qui refusera un mois hors plage, et deux
+ * versions de la même règle auraient fini par ne plus dire la même chose — le
+ * membre aurait coché un mois que l'envoi aurait rejeté sans qu'il comprenne.
+ *
+ * PUBLIQUE, comme la déclaration elle-même : un membre ne dispose d'aucun code.
+ * Elle ne révèle rien de plus que le tableau public — quels mois sont réglés.
+ */
+routeur.get('/mois-declarables', async (requete, reponse) => {
+  const idMembre = Number.parseInt(requete.query.member_id, 10);
+  if (!Number.isInteger(idMembre) || idMembre <= 0) {
+    return reponse.status(400).json({ error: 'Identifiant de membre invalide' });
+  }
+
+  try {
+    const membre = await requete.db.lireUne(
+      `SELECT ${CHAMPS_MEMBRE} FROM members WHERE id = ?`,
+      [idMembre]
+    );
+    if (!membre) return reponse.status(404).json({ error: 'Membre introuvable' });
+
+    const grille = await declaration.grilleMois(requete.db, membre);
+
+    console.log(
+      `[declaration] grille servie pour ${membre.name} : ` +
+        `${grille.mois.filter((mois) => mois.selectionnable).length} mois sélectionnables`
+    );
+    return reponse.status(200).json(grille);
+  } catch (erreur) {
+    console.error(`[declaration] grille impossible pour #${idMembre} : ${erreur.message}`);
+    return reponse.status(500).json({ error: 'Impossible de charger les mois déclarables' });
+  }
+});
+
 module.exports = routeur;
 // Partagés avec /api/stats, /api/journal et les exports : la règle de la
 // régularisation doit être la même partout, et la validation de la date de
 // versement ne doit exister qu'en un seul endroit.
 module.exports.estRegularisation = estRegularisation;
 module.exports.lireDateVersement = lireDateVersement;
+module.exports.regrouperDeclarations = regrouperDeclarations;
+module.exports.estListeDeMois = estListeDeMois;

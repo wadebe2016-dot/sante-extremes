@@ -109,6 +109,21 @@ const COLONNES_AJOUTEES = {
       // la colonne n'étant ajoutée qu'une fois.
       apres: 'UPDATE cotisations SET date_versement = COALESCE(date_validation, date_paiement)',
     },
+    // LOT 8 — déclaration sur plusieurs mois. Chaque mois reste UNE ligne ; ces
+    // deux colonnes disent seulement d'où elle vient.
+    //
+    //   groupe_declaration  identifiant commun aux lignes nées d'une même
+    //                       déclaration (UUID) : même justificatif, même moyen,
+    //                       même date de versement.
+    //   type_mois           'courant', 'arriere' ou 'avance', calculé à la
+    //                       création par rapport au mois en cours.
+    //
+    // AUCUN remplissage sur l'existant, et c'est voulu : les 253 cotisations de
+    // SDE001 n'ont pas été déclarées en groupe, leur inventer un identifiant
+    // commun les afficherait comme un lot de 253 mois. NULL se lit « ligne
+    // isolée » partout dans le code.
+    { nom: 'groupe_declaration', definition: 'TEXT' },
+    { nom: 'type_mois', definition: 'TEXT' },
   ],
   sanctions: [
     // LOT 3 ter — qui a encaissé la pénalité
@@ -412,6 +427,87 @@ const PARAMETRES_PAR_DEFAUT = Object.freeze({
 });
 
 /**
+ * Date d'effet des mesures d'une association, posée UNE fois à la migration.
+ *
+ * LOT 8 — LE DÉFAUT CORRIGÉ ICI : la date d'effet était une constante du
+ * produit, « 2026-10-06 », décision d'assemblée de Santé des extrêmes. Une
+ * association créée aujourd'hui héritait donc d'une date déjà passée, et son
+ * tout premier écran proposait de mettre à l'écart ses deux seuls membres. Le
+ * président qui découvre l'application n'a pas à commencer par là.
+ *
+ * Le défaut dépend donc de ce que la base contient DÉJÀ :
+ *
+ *   · au moins une cotisation → base en service avant le LOT 8. Elle garde la
+ *     date d'assemblée, et SDE001 avec ses 253 cotisations ne bouge pas d'un
+ *     jour ;
+ *   · aucune cotisation → association neuve. La date devient le premier jour du
+ *     MOIS SUIVANT : le temps que son premier cycle de cotisation se joue, rien
+ *     n'est proposé contre personne.
+ *
+ * Le critère est la cotisation et non le membre : l'association signalée par
+ * l'architecte avait deux membres et pas un versement, et c'est précisément le
+ * cas qu'il faut traiter comme neuf.
+ *
+ * « INSERT OR IGNORE » : un président qui a avancé ou reculé sa date d'effet la
+ * retrouve telle quelle au redémarrage suivant.
+ */
+async function poserDateEffetMesures(bd) {
+  const existant = await bd.lireUne("SELECT valeur FROM parametres WHERE cle = 'date_effet_mesures'");
+  if (existant) return;
+
+  const versements = await bd.lireUne('SELECT COUNT(*) AS nombre FROM cotisations');
+  const enService = versements && Number(versements.nombre) > 0;
+
+  const maintenant = new Date();
+  const moisSuivant = new Date(Date.UTC(maintenant.getUTCFullYear(), maintenant.getUTCMonth() + 1, 1));
+  const valeur = enService ? DATE_EFFET_ASSEMBLEE : moisSuivant.toISOString().slice(0, 10);
+
+  await bd.executer(
+    "INSERT OR IGNORE INTO parametres (cle, valeur, definit_par) VALUES ('date_effet_mesures', ?, 'defaut')",
+    [valeur]
+  );
+  console.log(
+    `[migration] date d'effet des mesures posée au ${valeur} ` +
+      `(${enService ? 'base en service' : 'association neuve'})`
+  );
+}
+
+/**
+ * Date d'effet des mesures décidée par l'assemblée de Santé des extrêmes.
+ *
+ * Elle vit ici parce qu'elle est désormais une VALEUR DE DÉPART et non plus une
+ * règle du produit : chaque association porte la sienne dans ses paramètres.
+ */
+const DATE_EFFET_ASSEMBLEE = '2026-10-06';
+
+/**
+ * Comble les dates d'adhésion absentes — LOT 8.
+ *
+ * « members.date_adhesion » est le point de départ de tout calcul d'arriéré.
+ * Vide, le calcul retombait sur la date de création de la fiche, puis sur le
+ * mois courant : deux replis muets qui pouvaient réclamer à un membre des mois
+ * qu'il ne devait pas. La colonne devient donc obligatoire en fait, à défaut de
+ * pouvoir l'être en SQLite sur une table existante — et le mois de création de
+ * la fiche fait foi, jamais le 1ᵉʳ janvier.
+ *
+ * Rejouable : le WHERE ne retient que les lignes encore vides.
+ */
+async function comblerDatesAdhesion(bd) {
+  const membres = await colonnesDe(bd, 'members');
+  if (membres.length === 0) return; // base neuve : schema.sql s'en charge
+
+  const resultat = await bd.executer(
+    `UPDATE members
+        SET date_adhesion = substr(COALESCE(created_at, strftime('%Y-%m-%dT%H:%M:%SZ', 'now')), 1, 7) || '-01'
+      WHERE date_adhesion IS NULL OR TRIM(date_adhesion) = ''`
+  );
+
+  if (resultat.changements > 0) {
+    console.log(`[migration] ${resultat.changements} date(s) d'adhésion comblée(s) au mois de création`);
+  }
+}
+
+/**
  * Pose les paramètres manquants, sans jamais écraser un réglage existant.
  *
  * « INSERT OR IGNORE » porte toute l'idempotence : un président qui a ramené sa
@@ -460,6 +556,8 @@ async function migrer(bd) {
     await migrerLignesDeDemande(bd);
     await bd.executerScript(schema);
     await poserParametresParDefaut(bd);
+    await poserDateEffetMesures(bd);
+    await comblerDatesAdhesion(bd);
   } catch (erreur) {
     console.error(`[migration] échec sur ${bd.etiquette} : ${erreur.message}`);
     throw erreur;
@@ -468,4 +566,4 @@ async function migrer(bd) {
   console.log(`[migration] schéma appliqué sur ${bd.etiquette}`);
 }
 
-module.exports = { migrer, PARAMETRES_PAR_DEFAUT, CHEMIN_SCHEMA };
+module.exports = { migrer, PARAMETRES_PAR_DEFAUT, CHEMIN_SCHEMA, DATE_EFFET_ASSEMBLEE };

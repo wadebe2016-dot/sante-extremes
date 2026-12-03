@@ -60,6 +60,24 @@ CREATE TABLE IF NOT EXISTS cotisations (
   valide_par      TEXT,   -- trésorier ayant validé, refusé ou saisi (LOT 3 ter)
   date_versement  DATETIME, -- jour où l'argent a été remis (entrée en caisse)
   date_paiement   TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+  -- LOT 8 — DÉCLARATION SUR PLUSIEURS MOIS. Un membre qui régularise août,
+  -- septembre et octobre d'un seul versement écrit TROIS lignes — une par mois
+  -- dû — et non une ligne de 15 000 sur un mois. C'est ce qui permet aux
+  -- écrans, aux exports, aux impayés et aux mesures de continuer à compter
+  -- mois par mois sans rien savoir du regroupement.
+  --
+  -- groupe_declaration  identifiant commun aux lignes nées d'une même
+  --                     déclaration (UUID). Elles partagent le justificatif,
+  --                     le moyen et la date de versement. NULL sur toutes les
+  --                     lignes d'avant le LOT 8, et sur une déclaration d'un
+  --                     seul mois faite par un ancien client.
+  -- type_mois           'courant', 'arriere' ou 'avance', calculé À LA
+  --                     CRÉATION par rapport au mois en cours. Figé : un
+  --                     arriéré d'août reste un arriéré l'année suivante, et
+  --                     le recalculer à la lecture ferait changer l'étiquette
+  --                     d'une ligne déjà classée.
+  groupe_declaration TEXT,
+  type_mois          TEXT,
   FOREIGN KEY (member_id) REFERENCES members (id) ON DELETE CASCADE
 );
 
@@ -69,6 +87,9 @@ CREATE INDEX IF NOT EXISTS idx_cotisations_date ON cotisations (date_paiement);
 CREATE INDEX IF NOT EXISTS idx_cotisations_statut ON cotisations (member_id, statut);
 -- LOT 4 : les arriérés se lisent par membre et par mois dû.
 CREATE INDEX IF NOT EXISTS idx_cotisations_mois ON cotisations (statut, date_paiement);
+-- LOT 8 : la file de validation du trésorier rassemble les lignes d'un même
+-- groupe, et la validation groupée les relit toutes par cet identifiant.
+CREATE INDEX IF NOT EXISTS idx_cotisations_groupe ON cotisations (groupe_declaration);
 
 -- ---------------------------------------------------------------------------
 -- LOT 3 — Sanctions : pénalités financières et suspensions

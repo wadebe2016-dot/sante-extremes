@@ -235,8 +235,8 @@ routeur.get('/', async (requete, reponse) => {
       mesures_a_ecarter: classement.a_ecarter.length,
       // Faux avant la date d'effet : l'application grise alors le raccourci
       // plutôt que d'inviter à une action que le serveur refuserait en 409.
-      mesures_applicable: mesuresApplicables(jour),
-      date_effet_mesures: dateEffetMesures(),
+      mesures_applicable: mesuresApplicables(jour, requete.db),
+      date_effet_mesures: dateEffetMesures(requete.db),
       total_membres_seance: situationMembres.length,
     };
 
