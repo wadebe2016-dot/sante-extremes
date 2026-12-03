@@ -145,6 +145,7 @@ Les codes font **six chiffres**. Le serveur bloque une IP après **cinq échecs 
 | `GET` | `/api/demandes?statut=&annee=` | — | 200 · 400 |
 | `GET` | `/api/decaissements?annee=` | — | 200 · 400 |
 | `POST` | `/api/cotisations/declarer` | — | 201 · 400 · 404 · 409 · 413 · 429 |
+| `GET` | `/api/cotisations/mois-declarables?member_id=` | — | 200 · 400 · 404 |
 | `GET` | `/api/export/historique.xlsx?annee=` | — | 200 · 400 |
 | `GET` | `/api/export/historique.pdf?annee=` | — | 200 · 400 |
 | `GET` | `/api/documents/reglement` | — | 200 · 404 |
@@ -154,6 +155,8 @@ Les codes font **six chiffres**. Le serveur bloque une IP après **cinq échecs 
 | `GET` | `/api/cotisations/:id/justificatif` | trésorier | 200 · 401 · 404 |
 | `POST` | `/api/cotisations/:id/valider` | trésorier | 200 · 401 · 404 · 409 |
 | `POST` | `/api/cotisations/:id/refuser` | trésorier | 200 · 400 · 401 · 404 · 409 |
+| `POST` | `/api/cotisations/groupe/:groupe/valider` | trésorier | 200 · 400 · 401 · 403 · 404 · 409 |
+| `POST` | `/api/cotisations/groupe/:groupe/refuser` | trésorier | 200 · 400 · 401 · 403 · 404 · 409 |
 | `GET` | `/api/admin/members` | secrétaire | 200 · 401 |
 | `POST` | `/api/admin/members` | secrétaire | 201 · 400 · 401 · 409 |
 | `DELETE` | `/api/admin/members/:id` | secrétaire | 200 · 400 · 401 · 404 |
@@ -180,11 +183,31 @@ Sert à l'application pour savoir quels onglets déverrouiller, sans exécuter d
 `fichier` (image, 5 Mo max, **facultatif**).
 
 **`POST /api/cotisations/declarer`** — déclaration par le membre, **publique**. `multipart/form-data` :
-`member_id`, `mois` (`AAAA-MM`), `date_versement` (`AAAA-MM-JJ`, **obligatoire**), `montant`, `moyen`,
+`member_id`, `mois`, `date_versement` (`AAAA-MM-JJ`, **obligatoire**), `montant`, `moyen`,
 `fichier` (image ou PDF, 5 Mo) — **obligatoire en Mobile Money, facultatif en espèces** : un transfert
 laisse une trace, une remise de billets non.
 La cotisation naît `en_attente` et ne compte nulle part avant validation par le trésorier.
 Plafond de 10 déclarations par IP et par heure ; 409 si le mois est déjà réglé ou déjà déclaré.
+
+#### LOT 8 — une déclaration couvre plusieurs mois
+
+Le champ `mois` des deux routes ci-dessus accepte désormais une **liste** :
+`mois=[{"mois":"2026-08","montant":5000}, …]`, jusqu'à douze mois, du mois d'adhésion du membre à
+mois courant + 12. Une **ligne par mois** est écrite, toutes rattachées au même `groupe_declaration`
+et au même justificatif : un seul versement a eu lieu. L'ancien format — un mois en chaîne de
+caractères — garde ses règles à la lettre, la version 8 de l'application étant déjà installée sur
+les téléphones. Le plafond de 10 déclarations par heure compte les **déclarations**, pas les mois.
+
+`GET /api/cotisations/mois-declarables?member_id=` rend la grille des vingt-cinq mois (douze
+derniers, mois en cours, douze suivants) avec, pour chacun, `statut` (`paye`, `en_attente`,
+`impaye`, `a_venir`), `selectionnable` et `en_retard`. Le calcul est côté serveur : lui seul connaît
+le mois d'adhésion et les mois déjà pris.
+
+`POST /api/cotisations/groupe/:groupe/valider` et `/refuser` tranchent tout un groupe d'un coup.
+Même règle qu'à la ligne : **un trésorier ne traite jamais sa propre cotisation**, le refus exige un
+motif, et seules les lignes encore `en_attente` sont touchées.
+
+Détail complet : [`docs/declaration-multi-mois.md`](docs/declaration-multi-mois.md).
 
 #### Trois dates, trois usages
 
